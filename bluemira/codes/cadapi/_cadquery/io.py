@@ -24,8 +24,10 @@ from typing import TYPE_CHECKING
 import cadquery as cq
 from OCP.APIHeaderSection import APIHeaderSection_MakeHeader
 from OCP.BRep import BRep_Builder, BRep_Tool
+from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import BRepBuilderAPI_NurbsConvert, BRepBuilderAPI_Transform
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.Bnd import Bnd_Box
 from OCP.Geom import (
     Geom_OffsetCurve,
     Geom_OffsetSurface,
@@ -172,12 +174,12 @@ def _is_offset_curve(curve) -> bool:
     return isinstance(curve, Geom_OffsetCurve)
 
 
-def _prepare_step_shape(shape: apiShape) -> apiShape:
+def _has_step_offset(shape: apiShape) -> bool:
     if any(
         _is_offset_curve(BRep_Tool.Curve_s(edge.wrapped, 0.0, 0.0))
         for edge in shape.Edges()
     ):
-        return cq.Shape.cast(BRepBuilderAPI_NurbsConvert(shape.wrapped, True).Shape())
+        return True
     for face in shape.Faces():
         surface = BRep_Tool.Surface_s(face.wrapped)
         while isinstance(surface, Geom_RectangularTrimmedSurface):
@@ -186,29 +188,110 @@ def _prepare_step_shape(shape: apiShape) -> apiShape:
             isinstance(surface, Geom_SweptSurface)
             and _is_offset_curve(surface.BasisCurve())
         ):
-            return cq.Shape.cast(
-                BRepBuilderAPI_NurbsConvert(shape.wrapped, True).Shape()
-            )
-    return shape
+            return True
+    return False
 
 
-def _verify_step(filename: str, shapes: list[apiShape]) -> None:
-    expected_solids = sum(len(shape.Solids()) for shape in shapes)
-    expected_faces = sum(len(shape.Faces()) for shape in shapes)
+def _prepare_step_shape(shape: apiShape) -> apiShape:
+    return cq.Shape.cast(BRepBuilderAPI_NurbsConvert(shape.wrapped, Copy=True).Shape())
+
+
+def _step_members(shape: apiShape) -> Iterable[apiShape]:
+    if isinstance(shape, cq.Compound):
+        for child in shape:
+            yield from _step_members(child)
+    else:
+        yield from shape.Solids() or [shape]
+
+
+def _prepare_step_export(
+    shapes: list[apiShape],
+) -> tuple[list[apiShape], tuple[apiShape, ...], bool]:
+    prepared = []
+    targets = {}
+    has_loose_offset = False
+    for shape in shapes:
+        offsets = [member for member in _step_members(shape) if _has_step_offset(member)]
+        for member in offsets:
+            if isinstance(member, cq.Solid):
+                # Like OCCT's shape maps, coalesce the exact same topology
+                # at the same placement (not distinct coincident solids).
+                targets[member] = None
+            else:
+                has_loose_offset = True
+        prepared.append(_prepare_step_shape(shape) if offsets else shape)
+    return prepared, tuple(targets), has_loose_offset
+
+
+def _step_bounds(shape: apiShape) -> tuple[float, ...]:
+    box = Bnd_Box()
+    BRepBndLib.AddOptimal_s(
+        shape.wrapped, box, useTriangulation=False, useShapeTolerance=False
+    )
+    return box.Get()
+
+
+def _verify_step(
+    filename: str,
+    shapes: list[apiShape],
+    targets: tuple[apiShape, ...],
+    *,
+    has_loose_offset: bool,
+) -> None:
     reader = STEPControl_Reader()
     if reader.ReadFile(str(filename)) != IFSelect_RetDone:
         raise CadQueryError(f"Failed to read back STEP file: {filename}")
+    # The writer takes metre-native input. Set this reader's unit after ReadFile
+    # (which creates the model), and before transfer; do not change global units.
+    reader.SetSystemLengthUnit(1000.0)
     reader.TransferRoots()
     result = reader.OneShape()
-    solids = faces = 0
-    if not result.IsNull():
-        imported = cq.Shape.cast(result)
-        solids, faces = len(imported.Solids()), len(imported.Faces())
-    if (solids, faces) != (expected_solids, expected_faces):
-        raise CadQueryError(
-            f"STEP file {filename}: expected {expected_solids} solids and "
-            f"{expected_faces} faces, read {solids} solids and {faces} faces"
-        )
+    imported = None if result.IsNull() else cq.Shape.cast(result)
+    solids = imported.Solids() if imported is not None else []
+
+    def read_faces():
+        return len(imported.Faces()) if imported is not None else 0
+
+    if has_loose_offset:
+        # No solid to identify an offset-bearing open shell/face by. Retain the
+        # previous count check for exports containing loose offset geometry.
+        expected_solids = sum(len(shape.Solids()) for shape in shapes)
+        expected_faces = sum(len(shape.Faces()) for shape in shapes)
+        faces = read_faces()
+        if (len(solids), faces) != (expected_solids, expected_faces):
+            raise CadQueryError(
+                f"STEP file {filename}: expected {expected_solids} solids and "
+                f"{expected_faces} faces, read {len(solids)} solids and {faces} faces"
+            )
+
+    # STEP may coalesce repeated ordinary members or standalone shared faces.
+    # Compare only the source offset solids. Geometry bounds are independent of
+    # the root order and unlike volume integration are stable across conversion.
+    expected = [(len(target.Faces()), _step_bounds(target)) for target in targets]
+    face_counts = {count for count, _ in expected}
+    candidates = [
+        (count, _step_bounds(solid), solid)
+        for solid in solids
+        if (count := len(solid.Faces())) in face_counts
+    ]
+    for face_count, bounds in expected:
+        for index, (count, candidate_bounds, solid) in enumerate(candidates):
+            if (
+                count == face_count
+                and all(
+                    math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-6)
+                    for a, b in zip(bounds, candidate_bounds, strict=True)
+                )
+                and solid.isValid()
+            ):
+                candidates.pop(index)
+                break
+        else:
+            raise CadQueryError(
+                f"STEP file {filename}: missing offset solid with {face_count} "
+                f"faces at bounds {bounds}; expected 1 solids and "
+                f"{face_count} faces, read {len(solids)} solids and {read_faces()} faces"
+            )
 
 
 def save_as_STP(shapes: list[apiShape], filename: str = "test", **kwargs):
@@ -219,7 +302,7 @@ def save_as_STP(shapes: list[apiShape], filename: str = "test", **kwargs):
     if not isinstance(shapes, list):
         shapes = [shapes]
 
-    shapes = [_prepare_step_shape(shape) for shape in shapes]
+    shapes, targets, has_loose_offset = _prepare_step_export(shapes)
     with _step_write_settings():
         writer = STEPControl_Writer()
         for s in shapes:
@@ -229,7 +312,8 @@ def save_as_STP(shapes: list[apiShape], filename: str = "test", **kwargs):
 
     if status != IFSelect_RetDone:
         raise CadQueryError(f"Failed to write STEP file: {filename}")
-    _verify_step(filename, shapes)
+    if targets or has_loose_offset:
+        _verify_step(filename, shapes, targets, has_loose_offset=has_loose_offset)
 
 
 def _write_labeled_step(shapes, labels, filename, colours=None):
@@ -406,7 +490,7 @@ def save_cad(
         filename = str(p) + f".{append_ext}"
 
     if cad_format == CADFileType.STEP:
-        shapes = [_prepare_step_shape(shape) for shape in shapes]
+        shapes, targets, has_loose_offset = _prepare_step_export(shapes)
         with _step_write_settings():
             if labels_list:
                 status = _write_labeled_step(
@@ -420,7 +504,8 @@ def save_cad(
                 status = writer.Write(str(filename))
         if status != IFSelect_RetDone:
             raise CadQueryError(f"Failed to write STEP file: {filename}")
-        _verify_step(filename, shapes)
+        if targets or has_loose_offset:
+            _verify_step(filename, shapes, targets, has_loose_offset=has_loose_offset)
     elif cad_format == CADFileType.STL:
         _write_stl(shapes, filename)
     elif cad_format == CADFileType.GLTRANSMISSION:

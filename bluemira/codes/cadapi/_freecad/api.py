@@ -2015,10 +2015,10 @@ def _is_offset_curve(curve) -> bool:
     return basis is not None and _is_offset_curve(basis)
 
 
-def _prepare_step_shape(shape: apiShape) -> apiShape:
+def _has_step_offset(shape: apiShape) -> bool:
     # Degenerate edges (for example sphere poles) have no usable 3D curve.
     if any(_is_offset_curve(edge.Curve) for edge in shape.Edges if not edge.Degenerated):
-        return shape.copy().toNurbs()
+        return True
     for face in shape.Faces:
         surface = face.Surface
         while isinstance(surface, Part.RectangularTrimmedSurface):
@@ -2027,18 +2027,58 @@ def _prepare_step_shape(shape: apiShape) -> apiShape:
             isinstance(surface, (Part.SurfaceOfExtrusion, Part.SurfaceOfRevolution))
             and _is_offset_curve(surface.BasisCurve)
         ):
-            return shape.copy().toNurbs()
-    return shape
+            return True
+    return False
+
+
+def _prepare_step_shape(shape: apiShape) -> apiShape:
+    return shape.copy().toNurbs()
+
+
+def _prepare_step_export(shapes: list[apiShape]) -> tuple[list[apiShape], bool]:
+    offsets = [_has_step_offset(shape) for shape in shapes]
+    return [
+        _prepare_step_shape(shape) if offset else shape
+        for shape, offset in zip(shapes, offsets, strict=True)
+    ], any(offsets)
+
+
+def _compound_children(shape: apiShape) -> Iterator[apiShape]:
+    # childShapes() indexes subshapes and collapses an identity duplicate.
+    try:
+        children = iter(shape)
+    except TypeError:
+        # FreeCAD 1.0's Python wrapper does not expose direct iteration.
+        from OCC.Core.TopoDS import TopoDS_Iterator  # noqa: PLC0415
+
+        iterator = TopoDS_Iterator(Part.__toPythonOCC__(shape))
+        while iterator.More():
+            yield Part.__fromPythonOCC__(iterator.Value())
+            iterator.Next()
+    else:
+        yield from children
+
+
+def _step_counts(shapes: Iterable[apiShape]) -> tuple[int, int]:
+    solids = faces = 0
+    for shape in shapes:
+        if shape.ShapeType == "Compound":
+            child_solids, child_faces = _step_counts(_compound_children(shape))
+            solids += child_solids
+            faces += child_faces
+        else:
+            solids += len(shape.Solids)
+            faces += len(shape.Faces)
+    return solids, faces
 
 
 def _verify_step(filename: str, shapes: list[apiShape]) -> None:
-    expected_solids = sum(len(shape.Solids) for shape in shapes)
-    expected_faces = sum(len(shape.Faces) for shape in shapes)
+    expected_solids, expected_faces = _step_counts(shapes)
     try:
         result = Part.read(str(filename))
     except Part.OCCError as exc:
         raise FreeCADError(f"Failed to read back STEP file: {filename}") from exc
-    solids, faces = len(result.Solids), len(result.Faces)
+    solids, faces = _step_counts([result])
     if (solids, faces) != (expected_solids, expected_faces):
         raise FreeCADError(
             f"STEP file {filename}: expected {expected_solids} solids and "
@@ -2078,9 +2118,11 @@ def save_as_STP(shapes: list[apiShape], filename: str = "test"):
     if not all(not shape.isNull() for shape in shapes):
         raise FreeCADError("Shape is null.")
 
-    compound = make_compound([_prepare_step_shape(shape) for shape in shapes])
+    shapes, has_offset = _prepare_step_export(shapes)
+    compound = make_compound(shapes)
     compound.exportStep(filename)
-    _verify_step(filename, [compound])
+    if has_offset:
+        _verify_step(filename, shapes)
 
 
 def _scale_obj(objs, scale: float = 1000):
@@ -2150,7 +2192,7 @@ def save_cad(
     })
 
     if cad_format is CADFileType.STEP:
-        shapes = [_prepare_step_shape(shape) for shape in shapes]
+        shapes, has_offset = _prepare_step_export(shapes)
 
     with Document(shapes, labels, doc_name) as doc:
         try:
@@ -2180,7 +2222,7 @@ def save_cad(
             f" '{str(cad_format.value).strip('$')}'"
         )
 
-    if cad_format is CADFileType.STEP:
+    if cad_format is CADFileType.STEP and has_offset:
         _verify_step(filename, shapes)
 
 
