@@ -766,6 +766,33 @@ class TestImportCAD:
         assert len(result.solids) == 1
         assert len(result.faces) == len(sphere.faces) == 1
 
+    @pytest.mark.parametrize("export", [save_cad, save_as_STP])
+    @pytest.mark.parametrize("primitive", ["cone", "torus"])
+    def test_save_and_import_step_curved_primitives(self, tmp_path, export, primitive):
+        if cadapi._BACKEND == "freecad":
+            from bluemira.codes.cadapi._freecad.api import Part  # noqa: PLC0415
+
+            shape = (
+                Part.makeCone(2, 0, 3) if primitive == "cone" else Part.makeTorus(3, 1)
+            )
+        else:
+            import cadquery as cq  # noqa: PLC0415
+
+            shape = (
+                cq.Solid.makeCone(2, 0, 3)
+                if primitive == "cone"
+                else cq.Solid.makeTorus(3, 1)
+            )
+        original = BluemiraSolid._create(shape)
+        file = tmp_path / f"{primitive}.stp"
+
+        export(original, filename=str(file))
+        result = import_cad(file)
+        assert isinstance(result, BluemiraSolid)
+        assert result.is_valid()
+        assert len(result.faces) == len(original.faces)
+        assert result.volume == pytest.approx(original.volume)
+
     @pytest.fixture
     def offset_face(self):
         t = np.linspace(0, 2 * np.pi, 40, endpoint=False)
@@ -836,6 +863,169 @@ class TestImportCAD:
             r"read\s+0\s+solids\s+and\s+1\s+faces$",
         ):
             export(solid, filename=str(file))
+
+    @staticmethod
+    def _write_step(shapes, file, writer):
+        if writer == "legacy":
+            save_as_STP(shapes, filename=str(file))
+        else:
+            names = [f"member_{i}" for i in range(len(shapes))]
+            save_cad(shapes, filename=file, names=names if writer == "named" else None)
+
+    @staticmethod
+    def _step_box():
+        wire = make_polygon(
+            [(10, 0, 0), (11, 0, 0), (11, 0, 1), (10, 0, 1)], closed=True
+        )
+        return extrude_shape(BluemiraFace(wire), (0, 1, 0))
+
+    @pytest.mark.skipif(cadapi._BACKEND != "cadquery", reason="CadQuery STEP coalescing")
+    @pytest.mark.parametrize("writer", ["legacy", "unnamed", "named"])
+    @pytest.mark.parametrize("shared", ["repeat", "face"])
+    @pytest.mark.parametrize("case", ["ordinary", "mixed", "loss"])
+    def test_cadquery_step_shared_members(
+        self, tmp_path, monkeypatch, offset_face, writer, shared, case
+    ):
+        from bluemira.codes.cadapi._cadquery import io  # noqa: PLC0415
+
+        box = self._step_box()
+        shapes = [box, box if shared == "repeat" else box.faces[0]]
+        solid = extrude_shape(offset_face, (0, 0.5, 0))
+        if case != "ordinary":
+            shapes.insert(0, solid)
+        file = tmp_path / "shared.stp"
+        if case == "ordinary" and hasattr(io, "_verify_step"):
+
+            def unexpected_verification(*_args):
+                pytest.fail("Ordinary STEP input entered offset verification")
+
+            monkeypatch.setattr(io, "_verify_step", unexpected_verification)
+        if case == "loss":
+            monkeypatch.setattr(io, "_prepare_step_shape", lambda shape: shape)
+            with pytest.raises(CadQueryError, match="STEP file"):
+                self._write_step(shapes, file, writer)
+        else:
+            self._write_step(shapes, file, writer)
+
+        result = import_cad(file)
+        assert len(result.solids) == (2 if case == "mixed" else 1)
+        assert len(result.faces) == {"ordinary": 6, "mixed": 13, "loss": 7}[case]
+        offset = [s for s in result.solids if s.center_of_mass[0] < 5]
+        if case == "mixed":
+            assert len(offset) == 1
+            assert offset[0].is_valid()
+            self._assert_offset_round_trip(offset, solid)
+        else:
+            assert not offset
+
+    @pytest.mark.skipif(cadapi._BACKEND != "cadquery", reason="CadQuery STEP guard")
+    @pytest.mark.parametrize("writer", ["legacy", "unnamed", "named"])
+    def test_cadquery_step_offset_loss_with_distractor(
+        self, tmp_path, monkeypatch, offset_face, writer
+    ):
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_NurbsConvert  # noqa: PLC0415
+
+        from bluemira.codes.cadapi._cadquery import io  # noqa: PLC0415
+
+        solid = extrude_shape(offset_face, (0, 0.5, 0))
+        distractor = solid.deepcopy()
+        distractor.translate((20, 0, 0))
+        distractor._set_shape(
+            io.cq.Shape.cast(
+                BRepBuilderAPI_NurbsConvert(distractor.shape.wrapped, Copy=True).Shape()
+            )
+        )
+        monkeypatch.setattr(io, "_prepare_step_shape", lambda shape: shape)
+        file = tmp_path / "distractor.stp"
+        with pytest.raises(CadQueryError, match="STEP file"):
+            self._write_step([solid, distractor], file, writer)
+
+        result = import_cad(file)
+        assert len(result.solids) == 1
+        assert len(result.faces) == 8
+        assert len(result.solids[0].faces) == 7
+        assert result.solids[0].center_of_mass[0] > 20
+
+    @pytest.mark.skipif(cadapi._BACKEND != "cadquery", reason="CadQuery STEP guard")
+    @pytest.mark.parametrize("writer", ["legacy", "unnamed", "named"])
+    @pytest.mark.parametrize("loss", [False, True])
+    def test_cadquery_step_offset_shell(
+        self, tmp_path, monkeypatch, offset_face, writer, loss
+    ):
+        from bluemira.codes.cadapi._cadquery import io  # noqa: PLC0415
+
+        _, outer = sorted(offset_face.boundary, key=lambda wire: wire.length)
+        shell = extrude_shape(outer, (0, 0.5, 0))
+        assert len(shell.faces) == 4
+        file = tmp_path / "shell.stp"
+        if loss:
+            monkeypatch.setattr(io, "_prepare_step_shape", lambda shape: shape)
+            with pytest.raises(
+                CadQueryError, match=r"read\s+0\s+solids\s+and\s+0\s+faces"
+            ):
+                self._write_step([shell], file, writer)
+        else:
+            self._write_step([shell], file, writer)
+            result = import_cad(file)
+            assert not result.solids
+            assert result.is_valid()
+            assert len(result.faces) == 4
+
+    @pytest.mark.skipif(cadapi._BACKEND != "freecad", reason="FreeCAD legacy compound")
+    @pytest.mark.parametrize("shared", ["repeat", "face"])
+    def test_freecad_step_ordinary_shared_members(self, tmp_path, monkeypatch, shared):
+        from bluemira.codes.cadapi._freecad import api  # noqa: PLC0415
+
+        def unexpected_verification(*_args):
+            pytest.fail("Ordinary STEP input entered offset verification")
+
+        if hasattr(api, "_verify_step"):
+            monkeypatch.setattr(api, "_verify_step", unexpected_verification)
+        box = self._step_box()
+        save_as_STP(
+            [box, box if shared == "repeat" else box.faces[0]],
+            filename=str(tmp_path / "shared.stp"),
+        )
+
+    @pytest.mark.skipif(cadapi._BACKEND != "freecad", reason="FreeCAD legacy compound")
+    @pytest.mark.parametrize("loss", [False, True])
+    def test_freecad_step_nested_offset(self, tmp_path, monkeypatch, offset_face, loss):
+        from OCC.Core.TopoDS import TopoDS_Iterator  # noqa: PLC0415
+
+        from bluemira.codes.cadapi._freecad import api  # noqa: PLC0415
+        from bluemira.geometry.compound import BluemiraCompound  # noqa: PLC0415
+
+        box = self._step_box()
+        compound = BluemiraCompound([box, box])
+        solid = extrude_shape(offset_face, (0, 0.5, 0))
+        file = tmp_path / "nested.stp"
+        if loss:
+            monkeypatch.setattr(api, "_prepare_step_shape", lambda shape: shape)
+            with pytest.raises(
+                FreeCADError, match=r"read\s+2\s+solids\s+and\s+13\s+faces"
+            ):
+                save_as_STP([solid, compound], filename=str(file))
+        else:
+            save_as_STP([solid, compound], filename=str(file))
+
+        def counts(shape):
+            if shape.ShapeType != "Compound":
+                return len(shape.Solids), len(shape.Faces)
+            iterator = TopoDS_Iterator(api.Part.__toPythonOCC__(shape))
+            children = []
+            while iterator.More():
+                children.append(counts(api.Part.__fromPythonOCC__(iterator.Value())))
+                iterator.Next()
+            return sum(s for s, _ in children), sum(f for _, f in children)
+
+        result = api.Part.read(str(file))
+        assert counts(result) == ((2, 13) if loss else (3, 19))
+        assert result.isValid()
+        assert sorted(len(s.Faces) for s in result.Solids) == (
+            [6, 6] if loss else [6, 6, 7]
+        )
+        if loss:
+            assert any(not s.isClosed() and len(s.Faces) == 1 for s in result.Shells)
 
     def test_save_and_import_wire(self, tmp_path):
         obj = make_circle(5, axis=(1, 1, 1))
