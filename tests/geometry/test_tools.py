@@ -22,6 +22,7 @@ from bluemira.base.constants import EPS
 from bluemira.base.file import get_bluemira_path
 from bluemira.base.logs import get_log_level, set_log_level
 from bluemira.codes.error import CadQueryError, FreeCADError
+from bluemira.geometry.compound import BluemiraCompound
 from bluemira.geometry.coordinates import get_area_2d
 from bluemira.geometry.error import GeometryError
 from bluemira.geometry.face import BluemiraFace
@@ -836,6 +837,124 @@ class TestImportCAD:
             r"read\s+0\s+solids\s+and\s+1\s+faces$",
         ):
             export(solid, filename=str(file))
+
+    @pytest.mark.skipif(cadapi._BACKEND != "freecad", reason="FreeCAD STEP assembly")
+    def test_save_as_stp_nested_repeat_with_offset(self, tmp_path, offset_face):
+        offset = extrude_shape(offset_face, (0, 0.5, 0))
+        box = BluemiraSolid._create(
+            cadapi.Part.makeBox(1, 1, 1, cadapi.Base.Vector(5, 0, 0))
+        )
+        nested = BluemiraCompound._create(
+            cadapi.Part.makeCompound([box.shape, box.shape])
+        )
+        assert (len(offset.faces), len(box.faces)) == (7, 6)
+
+        filename = tmp_path / "nested_offset.stp"
+        save_as_STP([offset, nested], filename=str(filename))
+        result = cadapi.Part.read(str(filename))
+        assert result.isValid()
+        assert (len(result.Solids), len(result.Faces)) == (3, 19)
+
+    @pytest.fixture
+    def legacy_boxes(self):
+        return [
+            BluemiraSolid._create(
+                cadapi.Part.makeBox(1, 1, 1, cadapi.Base.Vector(x, 0, 0))
+            )
+            for x in (5, 7)
+        ]
+
+    @staticmethod
+    def _legacy_nested(*solids):
+        return BluemiraCompound._create(
+            cadapi.Part.makeCompound([solid.shape for solid in solids])
+        )
+
+    @pytest.mark.skipif(cadapi._BACKEND != "freecad", reason="FreeCAD STEP assembly")
+    @pytest.mark.parametrize(
+        "case", ["repeat", "own-face", "nested-repeat", "nested-disjoint"]
+    )
+    def test_save_as_stp_ordinary_assembly(self, tmp_path, legacy_boxes, case):
+        box, other = legacy_boxes
+        shapes, expected = {
+            "repeat": ([box, box], (2, 12)),
+            "own-face": ([box, box.faces[0]], (1, 7)),
+            "nested-repeat": ([self._legacy_nested(box, box)], (2, 12)),
+            "nested-disjoint": ([self._legacy_nested(box, other)], (2, 12)),
+        }[case]
+        filename = tmp_path / "ordinary.stp"
+        save_as_STP(shapes, filename=str(filename))
+        result = cadapi.Part.read(str(filename))
+        assert result.isValid()
+        assert (len(result.Solids), len(result.Faces)) == expected
+
+    @pytest.mark.skipif(cadapi._BACKEND != "freecad", reason="FreeCAD STEP assembly")
+    @pytest.mark.parametrize("case", ["top-level-repeat", "nested-disjoint"])
+    def test_save_as_stp_other_mixed_assemblies(
+        self, tmp_path, offset_face, legacy_boxes, case
+    ):
+        offset = extrude_shape(offset_face, (0, 0.5, 0))
+        box, other = legacy_boxes
+        assembly = (
+            [box, box]
+            if case == "top-level-repeat"
+            else [self._legacy_nested(box, other)]
+        )
+        filename = tmp_path / "mixed.stp"
+        save_as_STP([offset, *assembly], filename=str(filename))
+        result = cadapi.Part.read(str(filename))
+        assert result.isValid()
+        assert (len(result.Solids), len(result.Faces)) == (3, 19)
+
+    @pytest.mark.skipif(cadapi._BACKEND != "freecad", reason="FreeCAD STEP assembly")
+    def test_save_as_stp_nested_repeat_rejects_partial_offset(
+        self, tmp_path, monkeypatch, offset_face, legacy_boxes
+    ):
+        writer = import_module(cadapi.save_as_STP.__module__)
+        monkeypatch.setattr(writer, "_prepare_step_shape", lambda shape: shape)
+        offset = extrude_shape(offset_face, (0, 0.5, 0))
+        box, _ = legacy_boxes
+        filename = tmp_path / "partial_nested.stp"
+
+        with pytest.raises(
+            FreeCADError,
+            match=r"expected\s+3\s+solids\s+and\s+19\s+faces,\s+"
+            r"read\s+2\s+solids\s+and\s+13\s+faces$",
+        ):
+            save_as_STP([offset, self._legacy_nested(box, box)], filename=str(filename))
+
+        # Both box occurrences survived, but the closed offset shell was
+        # reduced to an open, single-face shell outside either box.
+        result = cadapi.Part.read(str(filename))
+        assert len(result.Solids) == 2
+        assert len(result.Faces) == 13
+        # Native STEP read-back reports millimetres.
+        box_xmin = 1000 * box.shape.BoundBox.XMin
+        assert all(
+            solid.BoundBox.XMin == pytest.approx(box_xmin) for solid in result.Solids
+        )
+        assert len(offset.shape.Shells) == 1
+        assert offset.shape.Shells[0].isClosed()
+        remnants = [shell for shell in result.Shells if shell.BoundBox.XMax < box_xmin]
+        assert len(remnants) == 1
+        assert len(remnants[0].Faces) == 1
+        assert not remnants[0].isClosed()
+
+    @pytest.mark.skipif(cadapi._BACKEND != "freecad", reason="FreeCAD native primitives")
+    @pytest.mark.parametrize("primitive", ["cone", "torus"])
+    @pytest.mark.parametrize("export", [save_cad, save_as_STP])
+    def test_save_and_import_curved_solid(self, tmp_path, primitive, export):
+        shape = (
+            cadapi.Part.makeCone(1, 0, 2)
+            if primitive == "cone"
+            else cadapi.Part.makeTorus(2, 1)
+        )
+        filename = tmp_path / f"{primitive}.stp"
+        export(BluemiraSolid._create(shape), filename=str(filename))
+        result = cadapi.Part.read(str(filename))
+        assert result.isValid()
+        assert len(result.Solids) == 1
+        assert len(result.Faces) == len(shape.Faces)
 
     def test_save_and_import_wire(self, tmp_path):
         obj = make_circle(5, axis=(1, 1, 1))
