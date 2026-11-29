@@ -20,6 +20,7 @@ import bluemira.codes._geometryapi as cadapi
 from bluemira.base.constants import EPS
 from bluemira.base.file import get_bluemira_path
 from bluemira.base.logs import get_log_level, set_log_level
+from bluemira.geometry.coordinates import get_area_2d
 from bluemira.geometry.error import GeometryError
 from bluemira.geometry.face import BluemiraFace
 from bluemira.geometry.parameterisations import (
@@ -30,6 +31,7 @@ from bluemira.geometry.parameterisations import (
 )
 from bluemira.geometry.plane import BluemiraPlane
 from bluemira.geometry.shell import BluemiraShell
+from bluemira.geometry.solid import BluemiraSolid
 from bluemira.geometry.tools import (
     _signed_distance_2D,
     boolean_common,
@@ -749,6 +751,36 @@ class TestSavingCAD:
 
 
 class TestImportCAD:
+    @pytest.mark.parametrize("export", [save_cad, save_as_STP])
+    def test_save_and_import_offset_extrusion_solid(self, tmp_path, export):
+        t = np.linspace(0, 2 * np.pi, 40, endpoint=False)
+        inner = interpolate_bspline(
+            {"x": 2 + np.cos(t), "y": np.zeros_like(t), "z": 1.5 * np.sin(t)},
+            closed=True,
+        )
+        outer = offset_wire(inner, 0.2)
+        solid = extrude_shape(BluemiraFace([outer, inner]), (0, 0.5, 0))
+        file = tmp_path / "offset.stp"
+
+        export(solid, filename=str(file))
+        result = import_cad(file)
+        shapes = result if isinstance(result, list) else [result]
+
+        assert len(shapes) == 1
+        assert isinstance(shapes[0], BluemiraSolid)
+        assert len(shapes[0].faces) == len(solid.faces) == 7
+        assert shapes[0].volume > 0
+        # OCCT's default volume integral is less accurate after NURBS
+        # conversion. For this straight extrusion, measure volume from the
+        # two contours of a planar cap instead.
+        cap = next(face for face in shapes[0].faces if len(face.boundary) == 2)
+        areas = []
+        for wire in cap.boundary:
+            points = wire.discretise(1000, byedges=True)
+            areas.append(get_area_2d(points.x, points.z))
+        volume = abs(areas[0] - areas[1]) * 0.5
+        assert volume == pytest.approx(solid.volume, rel=1e-3)
+
     def test_save_and_import_wire(self, tmp_path):
         obj = make_circle(5, axis=(1, 1, 1))
         file = tmp_path / "file.stp"

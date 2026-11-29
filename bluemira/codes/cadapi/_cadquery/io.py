@@ -23,9 +23,16 @@ from typing import TYPE_CHECKING
 
 import cadquery as cq
 from OCP.APIHeaderSection import APIHeaderSection_MakeHeader
-from OCP.BRep import BRep_Builder
-from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+from OCP.BRep import BRep_Builder, BRep_Tool
+from OCP.BRepBuilderAPI import BRepBuilderAPI_NurbsConvert, BRepBuilderAPI_Transform
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.Geom import (
+    Geom_OffsetCurve,
+    Geom_OffsetSurface,
+    Geom_RectangularTrimmedSurface,
+    Geom_SweptSurface,
+    Geom_TrimmedCurve,
+)
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.Interface import Interface_Static
 from OCP.Message import Message_ProgressRange
@@ -159,6 +166,51 @@ def _step_write_settings():
             Interface_Static.SetCVal_s(k, v)
 
 
+def _is_offset_curve(curve) -> bool:
+    while isinstance(curve, Geom_TrimmedCurve):
+        curve = curve.BasisCurve()
+    return isinstance(curve, Geom_OffsetCurve)
+
+
+def _prepare_step_shape(shape: apiShape) -> apiShape:
+    if any(
+        _is_offset_curve(BRep_Tool.Curve_s(edge.wrapped, 0.0, 0.0))
+        for edge in shape.Edges()
+    ):
+        return cq.Shape.cast(BRepBuilderAPI_NurbsConvert(shape.wrapped, True).Shape())
+    for face in shape.Faces():
+        surface = BRep_Tool.Surface_s(face.wrapped)
+        while isinstance(surface, Geom_RectangularTrimmedSurface):
+            surface = surface.BasisSurface()
+        if isinstance(surface, Geom_OffsetSurface) or (
+            isinstance(surface, Geom_SweptSurface)
+            and _is_offset_curve(surface.BasisCurve())
+        ):
+            return cq.Shape.cast(
+                BRepBuilderAPI_NurbsConvert(shape.wrapped, True).Shape()
+            )
+    return shape
+
+
+def _verify_step(filename: str, shapes: list[apiShape]) -> None:
+    expected_solids = sum(len(shape.Solids()) for shape in shapes)
+    expected_faces = sum(len(shape.Faces()) for shape in shapes)
+    reader = STEPControl_Reader()
+    if reader.ReadFile(str(filename)) != IFSelect_RetDone:
+        raise CadQueryError(f"Failed to read back STEP file: {filename}")
+    reader.TransferRoots()
+    result = reader.OneShape()
+    solids = faces = 0
+    if not result.IsNull():
+        imported = cq.Shape.cast(result)
+        solids, faces = len(imported.Solids()), len(imported.Faces())
+    if (solids, faces) != (expected_solids, expected_faces):
+        raise CadQueryError(
+            f"STEP file {filename}: expected {expected_solids} solids and "
+            f"{expected_faces} faces, read {solids} solids and {faces} faces"
+        )
+
+
 def save_as_STP(shapes: list[apiShape], filename: str = "test", **kwargs):
     """Save shapes as a STEP file (legacy single-file method)."""
     if not filename.lower().endswith((".stp", ".step")):
@@ -167,6 +219,7 @@ def save_as_STP(shapes: list[apiShape], filename: str = "test", **kwargs):
     if not isinstance(shapes, list):
         shapes = [shapes]
 
+    shapes = [_prepare_step_shape(shape) for shape in shapes]
     with _step_write_settings():
         writer = STEPControl_Writer()
         for s in shapes:
@@ -176,6 +229,7 @@ def save_as_STP(shapes: list[apiShape], filename: str = "test", **kwargs):
 
     if status != IFSelect_RetDone:
         raise CadQueryError(f"Failed to write STEP file: {filename}")
+    _verify_step(filename, shapes)
 
 
 def _write_labeled_step(shapes, labels, filename, colours=None):
@@ -352,6 +406,7 @@ def save_cad(
         filename = str(p) + f".{append_ext}"
 
     if cad_format == CADFileType.STEP:
+        shapes = [_prepare_step_shape(shape) for shape in shapes]
         with _step_write_settings():
             if labels_list:
                 status = _write_labeled_step(
@@ -365,6 +420,7 @@ def save_cad(
                 status = writer.Write(str(filename))
         if status != IFSelect_RetDone:
             raise CadQueryError(f"Failed to write STEP file: {filename}")
+        _verify_step(filename, shapes)
     elif cad_format == CADFileType.STL:
         _write_stl(shapes, filename)
     elif cad_format == CADFileType.GLTRANSMISSION:

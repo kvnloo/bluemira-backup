@@ -2008,6 +2008,43 @@ def meshed_exporter(
     return wrapper
 
 
+def _is_offset_curve(curve) -> bool:
+    if isinstance(curve, Part.OffsetCurve):
+        return True
+    basis = getattr(curve, "BasisCurve", None)
+    return basis is not None and _is_offset_curve(basis)
+
+
+def _prepare_step_shape(shape: apiShape) -> apiShape:
+    if any(_is_offset_curve(edge.Curve) for edge in shape.Edges):
+        return shape.copy().toNurbs()
+    for face in shape.Faces:
+        surface = face.Surface
+        while isinstance(surface, Part.RectangularTrimmedSurface):
+            surface = surface.BasisSurface
+        if isinstance(surface, Part.OffsetSurface) or (
+            isinstance(surface, (Part.SurfaceOfExtrusion, Part.SurfaceOfRevolution))
+            and _is_offset_curve(surface.BasisCurve)
+        ):
+            return shape.copy().toNurbs()
+    return shape
+
+
+def _verify_step(filename: str, shapes: list[apiShape]) -> None:
+    expected_solids = sum(len(shape.Solids) for shape in shapes)
+    expected_faces = sum(len(shape.Faces) for shape in shapes)
+    try:
+        result = Part.read(str(filename))
+    except Part.OCCError as exc:
+        raise FreeCADError(f"Failed to read back STEP file: {filename}") from exc
+    solids, faces = len(result.Solids), len(result.Faces)
+    if (solids, faces) != (expected_solids, expected_faces):
+        raise FreeCADError(
+            f"STEP file {filename}: expected {expected_solids} solids and "
+            f"{expected_faces} faces, read {solids} solids and {faces} faces"
+        )
+
+
 def save_as_STP(shapes: list[apiShape], filename: str = "test"):
     """
     Saves a series of Shape objects as a STEP assembly
@@ -2040,8 +2077,9 @@ def save_as_STP(shapes: list[apiShape], filename: str = "test"):
     if not all(not shape.isNull() for shape in shapes):
         raise FreeCADError("Shape is null.")
 
-    compound = make_compound(shapes)
+    compound = make_compound([_prepare_step_shape(shape) for shape in shapes])
     compound.exportStep(filename)
+    _verify_step(filename, [compound])
 
 
 def _scale_obj(objs, scale: float = 1000):
@@ -2110,6 +2148,9 @@ def save_cad(
         for k in kwargs.keys() & {"unit", "no_dp", "author", "stp_file_scheme"}
     })
 
+    if cad_format is CADFileType.STEP:
+        shapes = [_prepare_step_shape(shape) for shape in shapes]
+
     with Document(shapes, labels, doc_name) as doc:
         try:
             cad_format.exporter(list(doc.parts()), filename, **kwargs)
@@ -2137,6 +2178,9 @@ def save_cad(
             f"{mesg} Not able to save object with format:"
             f" '{str(cad_format.value).strip('$')}'"
         )
+
+    if cad_format is CADFileType.STEP:
+        _verify_step(filename, shapes)
 
 
 # # =============================================================================
