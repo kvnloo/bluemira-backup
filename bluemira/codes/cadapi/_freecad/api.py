@@ -2015,10 +2015,10 @@ def _is_offset_curve(curve) -> bool:
     return basis is not None and _is_offset_curve(basis)
 
 
-def _prepare_step_shape(shape: apiShape) -> apiShape:
+def _has_step_offset_geometry(shape: apiShape) -> bool:
     # Degenerate edges (for example sphere poles) have no usable 3D curve.
     if any(_is_offset_curve(edge.Curve) for edge in shape.Edges if not edge.Degenerated):
-        return shape.copy().toNurbs()
+        return True
     for face in shape.Faces:
         surface = face.Surface
         while isinstance(surface, Part.RectangularTrimmedSurface):
@@ -2027,8 +2027,22 @@ def _prepare_step_shape(shape: apiShape) -> apiShape:
             isinstance(surface, (Part.SurfaceOfExtrusion, Part.SurfaceOfRevolution))
             and _is_offset_curve(surface.BasisCurve)
         ):
-            return shape.copy().toNurbs()
-    return shape
+            return True
+    return False
+
+
+def _prepare_step_shape(shape: apiShape) -> apiShape:
+    return shape.copy().toNurbs() if _has_step_offset_geometry(shape) else shape
+
+
+def _step_compound_members(shapes: Iterable[apiShape]) -> Iterator[apiShape]:
+    # STEP exports compound members separately; faces shared by two solids
+    # therefore contribute once per solid, not once per enclosing compound.
+    for shape in shapes:
+        if isinstance(shape, Part.Compound):
+            yield from _step_compound_members(shape.childShapes())
+        else:
+            yield shape
 
 
 def _verify_step(filename: str, shapes: list[apiShape]) -> None:
@@ -2078,9 +2092,14 @@ def save_as_STP(shapes: list[apiShape], filename: str = "test"):
     if not all(not shape.isNull() for shape in shapes):
         raise FreeCADError("Shape is null.")
 
-    compound = make_compound([_prepare_step_shape(shape) for shape in shapes])
-    compound.exportStep(filename)
-    _verify_step(filename, [compound])
+    # FreeCAD's topology lists can collapse repeated occurrences inside a
+    # compound. Preserve ordinary legacy exports; guard the offset path based
+    # on the original geometry, independently of NURBS preparation.
+    verify = any(_has_step_offset_geometry(shape) for shape in shapes)
+    prepared = [_prepare_step_shape(shape) for shape in shapes] if verify else shapes
+    make_compound(prepared).exportStep(filename)
+    if verify:
+        _verify_step(filename, list(_step_compound_members(prepared)))
 
 
 def _scale_obj(objs, scale: float = 1000):

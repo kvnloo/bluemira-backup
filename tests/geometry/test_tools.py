@@ -837,6 +837,22 @@ class TestImportCAD:
         ):
             export(solid, filename=str(file))
 
+    @pytest.mark.skipif(
+        cadapi._BACKEND != "freecad", reason="FreeCAD legacy STEP compound semantics"
+    )
+    def test_save_as_step_mixed_offset_and_shared_solid(self, tmp_path, offset_face):
+
+        offset = extrude_shape(offset_face, (0, 0.5, 0))
+        square = make_polygon([(5, 0, 0), (6, 0, 0), (6, 1, 0), (5, 1, 0)], closed=True)
+        box = extrude_shape(BluemiraFace(square), (0, 0, 1))
+        filename = str(tmp_path / "mixed.stp")
+
+        save_as_STP([offset, box, box], filename)
+
+        result = cadapi.Part.read(filename)
+        assert result.isValid()
+        assert (len(result.Solids), len(result.Faces)) == (3, 19)
+
     def test_save_and_import_wire(self, tmp_path):
         obj = make_circle(5, axis=(1, 1, 1))
         file = tmp_path / "file.stp"
