@@ -2016,7 +2016,8 @@ def _is_offset_curve(curve) -> bool:
 
 
 def _prepare_step_shape(shape: apiShape) -> apiShape:
-    if any(_is_offset_curve(edge.Curve) for edge in shape.Edges):
+    # Degenerate edges (for example sphere poles) have no usable 3D curve.
+    if any(_is_offset_curve(edge.Curve) for edge in shape.Edges if not edge.Degenerated):
         return shape.copy().toNurbs()
     for face in shape.Faces:
         surface = face.Surface

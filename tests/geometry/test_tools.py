@@ -752,6 +752,19 @@ class TestSavingCAD:
 
 class TestImportCAD:
     @pytest.mark.parametrize("export", [save_cad, save_as_STP])
+    def test_save_and_import_sphere_with_degenerate_edges(self, tmp_path, export):
+        arc = make_circle_arc_3P((0, 0, -1), (1, 0, 0), (0, 0, 1))
+        diameter = make_polygon([(0, 0, 1), (0, 0, -1)])
+        sphere = revolve_shape(BluemiraFace(BluemiraWire([arc, diameter])), degree=360)
+        file = tmp_path / "sphere.stp"
+
+        export(sphere, filename=str(file))
+        result = import_cad(file)
+
+        assert len(result.solids) == 1
+        assert len(result.faces) == len(sphere.faces) == 1
+
+    @pytest.mark.parametrize("export", [save_cad, save_as_STP])
     def test_save_and_import_offset_extrusion_solid(self, tmp_path, export):
         t = np.linspace(0, 2 * np.pi, 40, endpoint=False)
         inner = interpolate_bspline(
