@@ -9,6 +9,7 @@ import json
 import re
 from copy import deepcopy
 from datetime import datetime
+from importlib import import_module
 from pathlib import Path
 from unittest import mock
 
@@ -20,6 +21,7 @@ import bluemira.codes._geometryapi as cadapi
 from bluemira.base.constants import EPS
 from bluemira.base.file import get_bluemira_path
 from bluemira.base.logs import get_log_level, set_log_level
+from bluemira.codes.error import CadQueryError, FreeCADError
 from bluemira.geometry.coordinates import get_area_2d
 from bluemira.geometry.error import GeometryError
 from bluemira.geometry.face import BluemiraFace
@@ -764,35 +766,76 @@ class TestImportCAD:
         assert len(result.solids) == 1
         assert len(result.faces) == len(sphere.faces) == 1
 
-    @pytest.mark.parametrize("export", [save_cad, save_as_STP])
-    def test_save_and_import_offset_extrusion_solid(self, tmp_path, export):
+    @pytest.fixture
+    def offset_face(self):
         t = np.linspace(0, 2 * np.pi, 40, endpoint=False)
         inner = interpolate_bspline(
             {"x": 2 + np.cos(t), "y": np.zeros_like(t), "z": 1.5 * np.sin(t)},
             closed=True,
         )
-        outer = offset_wire(inner, 0.2)
-        solid = extrude_shape(BluemiraFace([outer, inner]), (0, 0.5, 0))
-        file = tmp_path / "offset.stp"
+        return BluemiraFace([offset_wire(inner, 0.2), inner])
 
-        export(solid, filename=str(file))
-        result = import_cad(file)
+    @staticmethod
+    def _assert_offset_round_trip(result, original):
         shapes = result if isinstance(result, list) else [result]
-
         assert len(shapes) == 1
-        assert isinstance(shapes[0], BluemiraSolid)
-        assert len(shapes[0].faces) == len(solid.faces) == 7
-        assert shapes[0].volume > 0
-        # OCCT's default volume integral is less accurate after NURBS
-        # conversion. For this straight extrusion, measure volume from the
-        # two contours of a planar cap instead.
-        cap = next(face for face in shapes[0].faces if len(face.boundary) == 2)
+        solid = shapes[0]
+        assert isinstance(solid, BluemiraSolid)
+        assert len(solid.faces) == len(original.faces) == 7
+        assert solid.volume > 0
+
+        # OCCT's default volume integral loses accuracy after NURBS conversion.
+        # For this straight extrusion, the two annular planar faces give both
+        # the cross-section and the depth of the read-back solid.
+        cap, other_cap = [face for face in solid.faces if len(face.boundary) == 2]
+        depth = abs(cap.center_of_mass[1] - other_cap.center_of_mass[1])
         areas = []
         for wire in cap.boundary:
             points = wire.discretise(1000, byedges=True)
             areas.append(get_area_2d(points.x, points.z))
-        volume = abs(areas[0] - areas[1]) * 0.5
-        assert volume == pytest.approx(solid.volume, rel=1e-3)
+        volume = abs(areas[0] - areas[1]) * depth
+        assert volume == pytest.approx(original.volume, rel=1e-3), "STEP volume mismatch"
+
+    @pytest.mark.parametrize("export", [save_cad, save_as_STP])
+    def test_save_and_import_offset_extrusion_solid(self, tmp_path, export, offset_face):
+        solid = extrude_shape(offset_face, (0, 0.5, 0))
+        file = tmp_path / "offset.stp"
+        export(solid, filename=str(file))
+        self._assert_offset_round_trip(import_cad(file), solid)
+
+    @pytest.mark.parametrize("export", [save_cad, save_as_STP])
+    def test_offset_round_trip_rejects_wrong_depth(self, tmp_path, export, offset_face):
+        full = extrude_shape(offset_face, (0, 0.5, 0))
+        half = extrude_shape(offset_face, (0, 0.25, 0))
+        file = tmp_path / "half_depth.stp"
+        export(half, filename=str(file))
+        result = import_cad(file)
+
+        self._assert_offset_round_trip(result, half)
+        with pytest.raises(AssertionError, match=r"^STEP volume mismatch"):
+            self._assert_offset_round_trip(result, full)
+
+    @pytest.mark.parametrize("export", [save_cad, save_as_STP])
+    def test_step_writer_rejects_partial_offset(
+        self, tmp_path, monkeypatch, export, offset_face
+    ):
+        error = {"freecad": FreeCADError, "cadquery": CadQueryError}[cadapi._BACKEND]
+        # The dispatcher can re-export the writer; patch its defining module.
+        writer = getattr(export.__globals__["cadapi"], export.__name__)
+        backend_module = import_module(writer.__module__)
+        monkeypatch.setattr(
+            backend_module, "_prepare_step_shape", lambda shape: shape, raising=False
+        )
+
+        solid = extrude_shape(offset_face, (0, 0.5, 0))
+        file = tmp_path / "partial.stp"
+        with pytest.raises(
+            error,
+            # Bluemira errors wrap long messages, including the read-back counts.
+            match=r"expected\s+1\s+solids\s+and\s+7\s+faces,\s+"
+            r"read\s+0\s+solids\s+and\s+1\s+faces$",
+        ):
+            export(solid, filename=str(file))
 
     def test_save_and_import_wire(self, tmp_path):
         obj = make_circle(5, axis=(1, 1, 1))
