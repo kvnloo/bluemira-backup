@@ -837,6 +837,95 @@ class TestImportCAD:
         ):
             export(solid, filename=str(file))
 
+    @pytest.mark.parametrize(
+        ("export", "names"),
+        [
+            (save_as_STP, None),
+            (save_cad, None),
+            pytest.param(
+                save_cad,
+                ["offset", "box"],
+                marks=pytest.mark.skipif(
+                    cadapi._BACKEND != "cadquery", reason="CadQuery named STEP path"
+                ),
+            ),
+        ],
+        ids=["legacy", "unnamed", "named"],
+    )
+    def test_mixed_offset_round_trip(self, tmp_path, export, names, offset_face):
+        offset = extrude_shape(offset_face, (0, 0.5, 0))
+        box_face = BluemiraFace(
+            make_polygon([(5, 0, 0), (6, 0, 0), (6, 0, 1), (5, 0, 1)], closed=True)
+        )
+        box = extrude_shape(box_face, (0, 1, 0))
+        file = tmp_path / "mixed_offset.stp"
+        kwargs = {} if names is None else {"names": names}
+        export([offset, box], filename=str(file), **kwargs)
+        if cadapi._BACKEND == "freecad":
+            import Part  # noqa: PLC0415
+
+            # Read the assembly directly: document import also returns non-shape
+            # assembly nodes. Part.read normalises STEP metres to millimetres.
+            result = Part.read(str(file))
+            solids = [
+                BluemiraSolid._create(cadapi.scale_shape(solid, 1e-3))
+                for solid in result.Solids
+            ]
+        else:
+            result = import_cad(file)
+            roots = result if isinstance(result, list) else [result]
+            solids = [solid for shape in roots for solid in shape.solids]
+
+        solids.sort(key=lambda solid: len(solid.faces))
+        assert len(solids) == 2
+        assert len(solids[0].faces) == 6
+        assert solids[0].volume == pytest.approx(1)
+        self._assert_offset_round_trip(solids[1], offset)
+
+    @pytest.mark.skipif(cadapi._BACKEND != "cadquery", reason="CadQuery named STEP path")
+    def test_named_partial_offset(self, tmp_path, monkeypatch, offset_face):
+        writer_module = import_module(cadapi.save_cad.__module__)
+        monkeypatch.setattr(writer_module, "_prepare_step_shape", lambda shape: shape)
+        solid = extrude_shape(offset_face, (0, 0.5, 0))
+        file = tmp_path / "named_partial.stp"
+        with pytest.raises(
+            CadQueryError,
+            match=r"expected\s+1\s+solids\s+and\s+7\s+faces,\s+"
+            r"read\s+0\s+solids\s+and\s+1\s+faces$",
+        ):
+            save_cad(solid, filename=str(file), names="offset")
+
+    @pytest.mark.skipif(cadapi._BACKEND != "freecad", reason="FreeCAD legacy compound")
+    @pytest.mark.parametrize("partial", [False, True])
+    def test_legacy_step_nested_offset_occurrences(
+        self, tmp_path, monkeypatch, offset_face, partial
+    ):
+        import Part  # noqa: PLC0415
+        from FreeCAD import Vector  # noqa: PLC0415
+
+        offset = extrude_shape(offset_face, (0, 0.5, 0))
+        box = Part.makeBox(1, 1, 1, Vector(5, 0, 0))
+        compound = Part.makeCompound([box, box])
+        filename = str(tmp_path / "nested_offset.stp")
+        if partial:
+            writer_module = import_module(cadapi.save_as_STP.__module__)
+            monkeypatch.setattr(
+                writer_module, "_prepare_step_shape", lambda shape: shape
+            )
+            with pytest.raises(
+                FreeCADError,
+                match=r"expected\s+3\s+solids\s+and\s+19\s+faces,\s+"
+                r"read\s+2\s+solids\s+and\s+13\s+faces$",
+            ):
+                cadapi.save_as_STP([offset.shape, compound], filename)
+        else:
+            cadapi.save_as_STP([offset.shape, compound], filename)
+
+        result = Part.read(filename)
+        assert (len(result.Solids), len(result.Faces)) == (
+            (2, 13) if partial else (3, 19)
+        )
+
     def test_save_and_import_wire(self, tmp_path):
         obj = make_circle(5, axis=(1, 1, 1))
         file = tmp_path / "file.stp"

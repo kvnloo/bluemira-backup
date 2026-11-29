@@ -2015,10 +2015,10 @@ def _is_offset_curve(curve) -> bool:
     return basis is not None and _is_offset_curve(basis)
 
 
-def _prepare_step_shape(shape: apiShape) -> apiShape:
+def _has_step_offset(shape: apiShape) -> bool:
     # Degenerate edges (for example sphere poles) have no usable 3D curve.
     if any(_is_offset_curve(edge.Curve) for edge in shape.Edges if not edge.Degenerated):
-        return shape.copy().toNurbs()
+        return True
     for face in shape.Faces:
         surface = face.Surface
         while isinstance(surface, Part.RectangularTrimmedSurface):
@@ -2027,8 +2027,37 @@ def _prepare_step_shape(shape: apiShape) -> apiShape:
             isinstance(surface, (Part.SurfaceOfExtrusion, Part.SurfaceOfRevolution))
             and _is_offset_curve(surface.BasisCurve)
         ):
-            return shape.copy().toNurbs()
+            return True
+    return False
+
+
+def _prepare_step_shape(shape: apiShape) -> apiShape:
+    if _has_step_offset(shape):
+        return shape.copy().toNurbs()
     return shape
+
+
+def _step_leaves(shape: apiShape) -> Iterator[apiShape]:
+    # FreeCAD's subshape lists deduplicate identical compound children.
+    if shape.ShapeType != "Compound":
+        yield shape
+        return
+
+    from OCC.Core.TopAbs import TopAbs_COMPOUND  # noqa: PLC0415
+    from OCC.Core.TopoDS import TopoDS_Iterator  # noqa: PLC0415
+
+    def leaves(compound):
+        # Defaults accumulate the parent's orientation and location.
+        children = TopoDS_Iterator(compound)
+        while children.More():
+            child = children.Value()
+            if child.ShapeType() == TopAbs_COMPOUND:
+                yield from leaves(child)
+            else:
+                yield Part.__fromPythonOCC__(child)
+            children.Next()
+
+    yield from leaves(Part.__toPythonOCC__(shape))
 
 
 def _verify_step(filename: str, shapes: list[apiShape]) -> None:
@@ -2078,9 +2107,12 @@ def save_as_STP(shapes: list[apiShape], filename: str = "test"):
     if not all(not shape.isNull() for shape in shapes):
         raise FreeCADError("Shape is null.")
 
+    verify_offset = any(_has_step_offset(shape) for shape in shapes)
     compound = make_compound([_prepare_step_shape(shape) for shape in shapes])
     compound.exportStep(filename)
-    _verify_step(filename, [compound])
+    if verify_offset:
+        leaves = [leaf for shape in shapes for leaf in _step_leaves(shape)]
+        _verify_step(filename, leaves)
 
 
 def _scale_obj(objs, scale: float = 1000):

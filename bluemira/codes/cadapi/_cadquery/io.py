@@ -172,12 +172,12 @@ def _is_offset_curve(curve) -> bool:
     return isinstance(curve, Geom_OffsetCurve)
 
 
-def _prepare_step_shape(shape: apiShape) -> apiShape:
+def _has_step_offset(shape: apiShape) -> bool:
     if any(
         _is_offset_curve(BRep_Tool.Curve_s(edge.wrapped, 0.0, 0.0))
         for edge in shape.Edges()
     ):
-        return cq.Shape.cast(BRepBuilderAPI_NurbsConvert(shape.wrapped, True).Shape())
+        return True
     for face in shape.Faces():
         surface = BRep_Tool.Surface_s(face.wrapped)
         while isinstance(surface, Geom_RectangularTrimmedSurface):
@@ -186,9 +186,13 @@ def _prepare_step_shape(shape: apiShape) -> apiShape:
             isinstance(surface, Geom_SweptSurface)
             and _is_offset_curve(surface.BasisCurve())
         ):
-            return cq.Shape.cast(
-                BRepBuilderAPI_NurbsConvert(shape.wrapped, True).Shape()
-            )
+            return True
+    return False
+
+
+def _prepare_step_shape(shape: apiShape) -> apiShape:
+    if _has_step_offset(shape):
+        return cq.Shape.cast(BRepBuilderAPI_NurbsConvert(shape.wrapped, True).Shape())
     return shape
 
 
@@ -219,17 +223,24 @@ def save_as_STP(shapes: list[apiShape], filename: str = "test", **kwargs):
     if not isinstance(shapes, list):
         shapes = [shapes]
 
-    shapes = [_prepare_step_shape(shape) for shape in shapes]
+    # Ordinary STEP may coalesce shared inputs on read-back. Only offset
+    # geometry needs the partial-write check, even if preparation fails.
+    verify_offset = any(_has_step_offset(shape) for shape in shapes)
+    prepared = (
+        [_prepare_step_shape(shape) for shape in shapes] if verify_offset else shapes
+    )
     with _step_write_settings():
         writer = STEPControl_Writer()
-        for s in shapes:
+        for s in prepared:
             writer.Transfer(s.wrapped, STEPControl_AsIs)
         _set_step_header_author(writer.Model())
         status = writer.Write(filename)
 
     if status != IFSelect_RetDone:
         raise CadQueryError(f"Failed to write STEP file: {filename}")
-    _verify_step(filename, shapes)
+    if verify_offset:
+        # Count the input topology, not the output of NURBS conversion.
+        _verify_step(filename, shapes)
 
 
 def _write_labeled_step(shapes, labels, filename, colours=None):
@@ -406,21 +417,25 @@ def save_cad(
         filename = str(p) + f".{append_ext}"
 
     if cad_format == CADFileType.STEP:
-        shapes = [_prepare_step_shape(shape) for shape in shapes]
+        verify_offset = any(_has_step_offset(shape) for shape in shapes)
+        prepared = (
+            [_prepare_step_shape(shape) for shape in shapes] if verify_offset else shapes
+        )
         with _step_write_settings():
             if labels_list:
                 status = _write_labeled_step(
-                    shapes, labels_list, filename, colours=colours
+                    prepared, labels_list, filename, colours=colours
                 )
             else:
                 writer = STEPControl_Writer()
-                for s in shapes:
+                for s in prepared:
                     writer.Transfer(s.wrapped, STEPControl_AsIs)
                 _set_step_header_author(writer.Model())
                 status = writer.Write(str(filename))
         if status != IFSelect_RetDone:
             raise CadQueryError(f"Failed to write STEP file: {filename}")
-        _verify_step(filename, shapes)
+        if verify_offset:
+            _verify_step(filename, shapes)
     elif cad_format == CADFileType.STL:
         _write_stl(shapes, filename)
     elif cad_format == CADFileType.GLTRANSMISSION:
